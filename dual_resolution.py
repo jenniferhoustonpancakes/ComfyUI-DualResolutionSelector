@@ -1,119 +1,83 @@
 """
-Dual Resolution Selector for paired upscaled/downscaled sampling
-(useful for Minimax H3 and other dual-pass / two-stage workflows).
-
-Given one aspect ratio, two megapixel budgets and a percentage tolerance,
-searches for integer dimensions (multiples of `multiple`) whose area stays
-inside the tolerance band and whose aspect ratio is closest to the target.
+Dual Resolution Selector
+Primary goal: make downscaled & upscaled aspects as close as possible.
+Secondary: stay near the requested aspect ratio and inside megapixel budgets.
 """
 
 from __future__ import annotations
 import math
+from typing import List, Tuple
 
 
 def _actual_aspect(width: int, height: int) -> float:
-    """Return width/height rounded to three decimal places."""
     if height == 0:
         return 0.0
     return round(width / height, 3)
 
 
-def _fit_with_tolerance(
+def _generate_candidates(
     aspect_ratio: float,
     megapixels: float,
     multiple: int,
-    tolerance: float,
-) -> tuple[int, int]:
+    tolerance_size: float,
+    tolerance_ratio: float,
+) -> List[Tuple[int, int, float, float]]:
     """
-    Find width/height (both multiples of `multiple`) such that:
-      - area is within ±tolerance of the target megapixel count
-      - realized aspect ratio is as close as possible to `aspect_ratio`
-
-    When tolerance == 0 the classic independent-rounding behaviour is used.
+    Return list of (w, h, aspect, area_err) that satisfy:
+      - area within ±tolerance_size of target
+      - aspect within ±tolerance_ratio of requested aspect_ratio
     """
-    if aspect_ratio <= 0:
-        raise ValueError("aspect_ratio must be > 0")
-    if megapixels <= 0:
-        raise ValueError("megapixels must be > 0")
-    if multiple < 1:
-        raise ValueError("multiple must be >= 1")
-    if tolerance < 0:
-        raise ValueError("tolerance must be >= 0")
-
     target_pixels = megapixels * 1024.0 * 1024.0
+    min_pixels = target_pixels * (1.0 - tolerance_size)
+    max_pixels = target_pixels * (1.0 + tolerance_size)
 
-    # Zero-tolerance fast path (original behaviour)
-    if tolerance == 0.0:
-        height = math.sqrt(target_pixels / aspect_ratio)
-        width = height * aspect_ratio
-        width = max(multiple, int(round(width / multiple)) * multiple)
-        height = max(multiple, int(round(height / multiple)) * multiple)
-        return width, height
+    min_aspect = aspect_ratio * (1.0 - tolerance_ratio)
+    max_aspect = aspect_ratio * (1.0 + tolerance_ratio)
 
-    min_pixels = target_pixels * (1.0 - tolerance)
-    max_pixels = target_pixels * (1.0 + tolerance)
-
-    # Ideal (unrounded) height for the exact target
     ideal_h = math.sqrt(target_pixels / aspect_ratio)
-
-    # Search a generous window of candidate heights around the ideal
-    # (enough to cover the tolerance band for typical aspect ratios)
+    # Generous search window so we don't miss good lattice points
     search_radius = max(
-        multiple * 8,
-        int(ideal_h * (math.sqrt(1.0 + tolerance) - 1.0) * 2) + multiple * 4,
+        multiple * 12,
+        int(ideal_h * (math.sqrt(1.0 + max(tolerance_size, 0.05)) - 1.0) * 3)
+        + multiple * 6,
     )
     h_min = max(multiple, int((ideal_h - search_radius) // multiple) * multiple)
     h_max = int((ideal_h + search_radius) // multiple) * multiple + multiple
 
-    best_w, best_h = None, None
-    best_aspect_err = float("inf")
-    best_area_err = float("inf")
+    candidates = []
+    seen = set()
 
     for h in range(h_min, h_max + 1, multiple):
-        # Ideal width for this height at the desired aspect
+        # Ideal width for this height at the *requested* aspect
         ideal_w = h * aspect_ratio
-        # Two nearest multiples are usually enough; also try the exact round
-        candidates_w = {
-            max(multiple, int(round(ideal_w / multiple)) * multiple),
-            max(multiple, int(math.floor(ideal_w / multiple)) * multiple),
-            max(multiple, int(math.ceil(ideal_w / multiple)) * multiple),
-        }
+        # Also explore a small band of widths so we can hit different aspects
+        for delta in range(-4, 5):
+            w = max(multiple, int(round((ideal_w + delta * multiple) / multiple)) * multiple)
+            if (w, h) in seen:
+                continue
+            seen.add((w, h))
 
-        for w in candidates_w:
             area = w * h
             if area < min_pixels or area > max_pixels:
                 continue
 
-            aspect = w / h
-            aspect_err = abs(aspect - aspect_ratio)
+            asp = w / h
+            if asp < min_aspect or asp > max_aspect:
+                continue
+
             area_err = abs(area - target_pixels)
+            candidates.append((w, h, asp, area_err))
 
-            # Prefer closer aspect; break ties by closer area
-            if (aspect_err < best_aspect_err - 1e-12) or (
-                abs(aspect_err - best_aspect_err) < 1e-12 and area_err < best_area_err
-            ):
-                best_aspect_err = aspect_err
-                best_area_err = area_err
-                best_w, best_h = w, h
+    # Fallback: classic rounding if nothing survived the filters
+    if not candidates:
+        h = max(multiple, int(round(ideal_h / multiple)) * multiple)
+        w = max(multiple, int(round(h * aspect_ratio / multiple)) * multiple)
+        candidates.append((w, h, w / h, abs(w * h - target_pixels)))
 
-    # Fallback: if the tolerance window was too tight for the grid, fall back
-    # to the classic rounding so the node never fails.
-    if best_w is None:
-        height = math.sqrt(target_pixels / aspect_ratio)
-        width = height * aspect_ratio
-        best_w = max(multiple, int(round(width / multiple)) * multiple)
-        best_h = max(multiple, int(round(height / multiple)) * multiple)
-
-    return best_w, best_h
+    return candidates
 
 
 class DualResolutionSelector:
-    """
-    Calculate a pair of resolutions that share the same target aspect ratio
-    but different megapixel budgets.  A percentage tolerance lets the node
-    trade a little area for a closer aspect match on the integer grid.
-    """
-
     @classmethod
     def INPUT_TYPES(cls):
         return {
@@ -121,11 +85,11 @@ class DualResolutionSelector:
                 "aspect_ratio": (
                     "FLOAT",
                     {
-                        "default": 1.7777778,  # 16:9
+                        "default": 1.7777778,
                         "min": 0.05,
                         "max": 20.0,
                         "step": 0.001,
-                        "tooltip": "Desired width/height ratio (e.g. 1.777... for 16:9, 1.0 for square).",
+                        "tooltip": "Desired width/height ratio (guide only).",
                     },
                 ),
                 "multiple": (
@@ -135,8 +99,7 @@ class DualResolutionSelector:
                         "min": 8,
                         "max": 128,
                         "step": 8,
-                        "tooltip": "Both width and height will be multiples of this value. "
-                                   "Use 32 for Minimax H3, 16 for many DiT models, 8/64 for UNet models.",
+                        "tooltip": "Both dimensions will be multiples of this value (32 for Minimax H3).",
                     },
                 ),
                 "upscaled_megapixels": (
@@ -146,8 +109,7 @@ class DualResolutionSelector:
                         "min": 0.05,
                         "max": 32.0,
                         "step": 0.05,
-                        "tooltip": "Target megapixels for the higher-resolution (upscaled) pass. "
-                                   "1.0 MP ≈ 1024×1024.",
+                        "tooltip": "Target megapixels for the higher-resolution pass.",
                     },
                 ),
                 "downscaled_megapixels": (
@@ -157,20 +119,28 @@ class DualResolutionSelector:
                         "min": 0.05,
                         "max": 16.0,
                         "step": 0.05,
-                        "tooltip": "Target megapixels for the lower-resolution (downscaled / first) pass.",
+                        "tooltip": "Target megapixels for the lower-resolution pass.",
                     },
                 ),
-                "tolerance": (
+                "tolerance_size": (
                     "FLOAT",
                     {
                         "default": 0.15,
                         "min": 0.0,
                         "max": 1.0,
                         "step": 0.01,
-                        "tooltip": "Allowed percentage deviation from each megapixel target "
-                                   "(0.20 = ±20 %).  Within this band the node prefers "
-                                   "dimensions whose aspect ratio is closest to the requested value. "
-                                   "0 disables the search and uses classic independent rounding.",
+                        "tooltip": "± percentage allowed on each megapixel target (0.15 = ±15 %).",
+                    },
+                ),
+                "tolerance_ratio": (
+                    "FLOAT",
+                    {
+                        "default": 0.03,
+                        "min": 0.0,
+                        "max": 0.5,
+                        "step": 0.005,
+                        "tooltip": "How far either resolution may drift from the requested "
+                                   "aspect ratio (0.03 ≈ ±3 %). Candidates outside this band are discarded.",
                     },
                 ),
             },
@@ -188,19 +158,14 @@ class DualResolutionSelector:
     FUNCTION = "calculate"
     CATEGORY = "utils/resolution"
     DESCRIPTION = (
-        "Produces two resolution pairs that share a target aspect ratio but "
-        "different megapixel budgets.  A percentage tolerance lets the search "
-        "trade a little area for a closer aspect match on the integer grid. "
-        "Useful for dual-sampling / two-stage workflows (e.g. Minimax H3)."
+        "Searches for downscaled & upscaled resolution pairs whose aspect ratios "
+        "are as close to each other as possible, while staying inside the size "
+        "tolerance and near the requested aspect ratio."
     )
 
     @classmethod
-    def IS_CHANGED(cls, aspect_ratio, multiple, upscaled_megapixels,
-                   downscaled_megapixels, tolerance):
-        # Force re-evaluation whenever any input changes.
-        # Returning a tuple of the inputs is enough for ComfyUI’s cache key.
-        return (aspect_ratio, multiple, upscaled_megapixels,
-                downscaled_megapixels, tolerance)
+    def IS_CHANGED(cls, **kwargs):
+        return float("NaN")
 
     def calculate(
         self,
@@ -208,25 +173,73 @@ class DualResolutionSelector:
         multiple: int,
         upscaled_megapixels: float,
         downscaled_megapixels: float,
-        tolerance: float,
+        tolerance_size: float,
+        tolerance_ratio: float,
     ):
-        up_w, up_h = _fit_with_tolerance(
-            aspect_ratio, upscaled_megapixels, multiple, tolerance
+        down_cands = _generate_candidates(
+            aspect_ratio, downscaled_megapixels, multiple,
+            tolerance_size, tolerance_ratio,
         )
-        down_w, down_h = _fit_with_tolerance(
-            aspect_ratio, downscaled_megapixels, multiple, tolerance
+        up_cands = _generate_candidates(
+            aspect_ratio, upscaled_megapixels, multiple,
+            tolerance_size, tolerance_ratio,
         )
 
-        up_aspect = _actual_aspect(up_w, up_h)
-        down_aspect = _actual_aspect(down_w, down_h)
+        best = None
+        best_pair_err = float("inf")
+        best_guide_err = float("inf")
+        best_area_err = float("inf")
 
-        return (up_w, up_h, up_aspect, down_w, down_h, down_aspect)
+        for dw, dh, d_asp, d_area_err in down_cands:
+            for uw, uh, u_asp, u_area_err in up_cands:
+                pair_err = abs(u_asp - d_asp)
+                guide_err = abs(u_asp - aspect_ratio) + abs(d_asp - aspect_ratio)
+                area_err = u_area_err + d_area_err
+
+                # Primary: closest aspects to each other
+                # Secondary: closer to the requested aspect
+                # Tertiary: closer to target areas
+                if (
+                    pair_err < best_pair_err - 1e-12
+                    or (
+                        abs(pair_err - best_pair_err) < 1e-12
+                        and guide_err < best_guide_err - 1e-12
+                    )
+                    or (
+                        abs(pair_err - best_pair_err) < 1e-12
+                        and abs(guide_err - best_guide_err) < 1e-12
+                        and area_err < best_area_err
+                    )
+                ):
+                    best_pair_err = pair_err
+                    best_guide_err = guide_err
+                    best_area_err = area_err
+                    best = (uw, uh, u_asp, dw, dh, d_asp)
+
+        if best is None:
+            # Absolute fallback (should almost never happen)
+            ideal_h = math.sqrt(downscaled_megapixels * 1024 ** 2 / aspect_ratio)
+            dh = max(multiple, int(round(ideal_h / multiple)) * multiple)
+            dw = max(multiple, int(round(dh * aspect_ratio / multiple)) * multiple)
+            ideal_h = math.sqrt(upscaled_megapixels * 1024 ** 2 / aspect_ratio)
+            uh = max(multiple, int(round(ideal_h / multiple)) * multiple)
+            uw = max(multiple, int(round(uh * aspect_ratio / multiple)) * multiple)
+            best = (uw, uh, uw / uh, dw, dh, dw / dh)
+
+        uw, uh, u_asp, dw, dh, d_asp = best
+        return (
+            uw,
+            uh,
+            _actual_aspect(uw, uh),
+            dw,
+            dh,
+            _actual_aspect(dw, dh),
+        )
 
 
 NODE_CLASS_MAPPINGS = {
     "DualResolutionSelector": DualResolutionSelector,
 }
-
 NODE_DISPLAY_NAME_MAPPINGS = {
     "DualResolutionSelector": "Dual Resolution Selector",
 }
